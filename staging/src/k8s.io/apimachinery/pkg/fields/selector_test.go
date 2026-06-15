@@ -19,6 +19,8 @@ package fields
 import (
 	"reflect"
 	"testing"
+
+	"k8s.io/apimachinery/pkg/selection"
 )
 
 func TestSplitTerms(t *testing.T) {
@@ -93,12 +95,13 @@ func TestSplitTerm(t *testing.T) {
 func TestEscapeValue(t *testing.T) {
 	// map values to their normalized escaped values
 	testcases := map[string]string{
-		``:      ``,
-		`a`:     `a`,
-		`=`:     `\=`,
-		`,`:     `\,`,
-		`\`:     `\\`,
-		`\=\,\`: `\\\=\\\,\\`,
+		``:        ``,
+		`a`:       `a`,
+		`=`:       `\=`,
+		`,`:       `\,`,
+		`*`:       `\*`,
+		`\`:       `\\`,
+		`\=\,\*`: `\\\=\\\,\\\*`,
 	}
 
 	for unescapedValue, escapedValue := range testcases {
@@ -137,6 +140,9 @@ func TestSelectorParse(t *testing.T) {
 		"x!=a,y=b",
 		`x=a||y\=b`,
 		`x=a\=\=b`,
+		`x=a\*b`,
+		`x=a*b`,
+		`x=a\**b`,
 	}
 	testBadStrings := []string{
 		"x=a||y=b",
@@ -211,9 +217,24 @@ func TestSelectorMatches(t *testing.T) {
 	expectMatch(t, "x=y,z=w", Set{"x": "y", "z": "w"})
 	expectMatch(t, "x!=y,z!=w", Set{"x": "z", "z": "a"})
 	expectMatch(t, "notin=in", Set{"notin": "in"}) // in and notin in exactMatch
+	expectMatch(t, "x=common-*", Set{"x": "common-pod"})
+	expectMatch(t, "x=*-pod", Set{"x": "common-pod"})
+	expectMatch(t, "x=*mon*", Set{"x": "common-pod"})
+	expectMatch(t, "x=common-*-1", Set{"x": "common-pod-1"})
+	expectMatch(t, "x=*a*a", Set{"x": "aba"})
+	expectMatch(t, "x=*ab*b", Set{"x": "abab"})
+	expectMatch(t, "x=*", Set{"x": ""})
+	expectMatch(t, "x!=common-*", Set{"x": "pod"})
+	expectMatch(t, `x=common-\*`, Set{"x": "common-*"})
+	expectMatch(t, `x=common-\**`, Set{"x": "common-*pod"})
 	expectNoMatch(t, "x=y", Set{"x": "z"})
 	expectNoMatch(t, "x=y,z=w", Set{"x": "w", "z": "w"})
 	expectNoMatch(t, "x!=y,z!=w", Set{"x": "z", "z": "w"})
+	expectNoMatch(t, "x=common-*", Set{"x": "pod-common"})
+	expectNoMatch(t, "x=*-pod", Set{"x": "pod-common"})
+	expectNoMatch(t, "x=*mon*", Set{"x": "pod"})
+	expectNoMatch(t, "x!=common-*", Set{"x": "common-pod"})
+	expectNoMatch(t, `x=common-\*`, Set{"x": "common-pod"})
 
 	fieldset := Set{
 		"foo":     "bar",
@@ -259,9 +280,11 @@ func TestSetMatches(t *testing.T) {
 	expectMatchDirect(t, Set{"foo": "bar"}, labelset)
 	expectMatchDirect(t, Set{"baz": "blah"}, labelset)
 	expectMatchDirect(t, Set{"foo": "bar", "baz": "blah"}, labelset)
+	expectMatchDirect(t, Set{"foo": "ba*"}, Set{"foo": "ba*"})
 	expectNoMatchDirect(t, Set{"foo": "=blah"}, labelset)
 	expectNoMatchDirect(t, Set{"baz": "=bar"}, labelset)
 	expectNoMatchDirect(t, Set{"foo": "=bar", "foobar": "bar", "baz": "blah"}, labelset)
+	expectNoMatchDirect(t, Set{"foo": "ba*"}, labelset)
 }
 
 func TestNilMapIsValid(t *testing.T) {
@@ -295,6 +318,59 @@ func TestSetIsEmpty(t *testing.T) {
 	}
 }
 
+func TestRequirements(t *testing.T) {
+	testCases := map[string]struct {
+		selector     string
+		requirements Requirements
+	}{
+		"hasTerm": {
+			selector: "x=common-pod",
+			requirements: Requirements{{
+				Field:    "x",
+				Operator: selection.Equals,
+				Value:    "common-pod",
+			}},
+		},
+		"hasWildcardTerm": {
+			selector: "x=common-*",
+			requirements: Requirements{{
+				Field:    "x",
+				Operator: selection.Equals,
+				Value:    "common-*",
+			}},
+		},
+		"notHasWildcardTerm": {
+			selector: "x!=common-*",
+			requirements: Requirements{{
+				Field:    "x",
+				Operator: selection.NotEquals,
+				Value:    "common-*",
+			}},
+		},
+		"mixed wildcard and exact terms": {
+			selector: "x=common-*,y=foo",
+			requirements: Requirements{
+				{
+					Field:    "x",
+					Operator: selection.Equals,
+					Value:    "common-*",
+				},
+				{
+					Field:    "y",
+					Operator: selection.Equals,
+					Value:    "foo",
+				},
+			},
+		},
+	}
+	for k, v := range testCases {
+		requirements := ParseSelectorOrDie(v.selector).Requirements()
+		if !reflect.DeepEqual(requirements, v.requirements) {
+			t.Errorf("%s: expected requirements %#v, got %#v", k, v.requirements, requirements)
+		}
+	}
+}
+
 func TestRequiresExactMatch(t *testing.T) {
 	testCases := map[string]struct {
 		S     Selector
@@ -307,6 +383,8 @@ func TestRequiresExactMatch(t *testing.T) {
 		"skipped hasTerm":           {&hasTerm{"a", "b"}, "test", "", false},
 		"valid hasTerm":             {&hasTerm{"test", "b"}, "test", "b", true},
 		"valid hasTerm no value":    {&hasTerm{"test", ""}, "test", "", true},
+		"parsed wildcard hasTerm":   {ParseSelectorOrDie("test=b*"), "test", "", false},
+		"parsed literal star":       {ParseSelectorOrDie(`test=b\*`), "test", "b*", true},
 		"valid notHasTerm":          {&notHasTerm{"test", "b"}, "test", "", false},
 		"valid notHasTerm no value": {&notHasTerm{"test", ""}, "test", "", false},
 		"nil andTerm":               {andTerm(nil), "test", "", false},

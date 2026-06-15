@@ -128,6 +128,54 @@ func (t *hasTerm) DeepCopySelector() Selector {
 	return out
 }
 
+type hasWildcardTerm struct {
+	hasTerm
+	wildcard []bool
+}
+
+func (t *hasWildcardTerm) Matches(ls Fields) bool {
+	return matchWildcard(t.value, t.wildcard, ls.Get(t.field))
+}
+
+func (t *hasWildcardTerm) RequiresExactMatch(field string) (value string, found bool) {
+	return "", false
+}
+
+func (t *hasWildcardTerm) Transform(fn TransformFunc) (Selector, error) {
+	field, value, err := fn(t.field, t.value)
+	if err != nil {
+		return nil, err
+	}
+	if len(field) == 0 && len(value) == 0 {
+		return Everything(), nil
+	}
+	if value == t.value {
+		return &hasWildcardTerm{
+			hasTerm:  hasTerm{field: field, value: value},
+			wildcard: append([]bool(nil), t.wildcard...),
+		}, nil
+	}
+	return newParsedHasTerm(field, value, wildcardForValue(value), strings.Contains(value, "*")), nil
+}
+
+func (t *hasWildcardTerm) DeepCopySelector() Selector {
+	if t == nil {
+		return nil
+	}
+	out := new(hasWildcardTerm)
+	*out = *t
+	out.wildcard = append([]bool(nil), t.wildcard...)
+	return out
+}
+
+func (t *hasWildcardTerm) Requirements() Requirements {
+	return t.hasTerm.Requirements()
+}
+
+func (t *hasWildcardTerm) String() string {
+	return fmt.Sprintf("%v=%v", t.field, escapeValue(t.value, t.wildcard))
+}
+
 type notHasTerm struct {
 	field, value string
 }
@@ -174,6 +222,54 @@ func (t *notHasTerm) DeepCopySelector() Selector {
 	out := new(notHasTerm)
 	*out = *t
 	return out
+}
+
+type notHasWildcardTerm struct {
+	notHasTerm
+	wildcard []bool
+}
+
+func (t *notHasWildcardTerm) Matches(ls Fields) bool {
+	return !matchWildcard(t.value, t.wildcard, ls.Get(t.field))
+}
+
+func (t *notHasWildcardTerm) RequiresExactMatch(field string) (value string, found bool) {
+	return "", false
+}
+
+func (t *notHasWildcardTerm) Transform(fn TransformFunc) (Selector, error) {
+	field, value, err := fn(t.field, t.value)
+	if err != nil {
+		return nil, err
+	}
+	if len(field) == 0 && len(value) == 0 {
+		return Everything(), nil
+	}
+	if value == t.value {
+		return &notHasWildcardTerm{
+			notHasTerm: notHasTerm{field: field, value: value},
+			wildcard:  append([]bool(nil), t.wildcard...),
+		}, nil
+	}
+	return newParsedNotHasTerm(field, value, wildcardForValue(value), strings.Contains(value, "*")), nil
+}
+
+func (t *notHasWildcardTerm) DeepCopySelector() Selector {
+	if t == nil {
+		return nil
+	}
+	out := new(notHasWildcardTerm)
+	*out = *t
+	out.wildcard = append([]bool(nil), t.wildcard...)
+	return out
+}
+
+func (t *notHasWildcardTerm) Requirements() Requirements {
+	return t.notHasTerm.Requirements()
+}
+
+func (t *notHasWildcardTerm) String() string {
+	return fmt.Sprintf("%v!=%v", t.field, escapeValue(t.value, t.wildcard))
 }
 
 type andTerm []Selector
@@ -272,18 +368,35 @@ func SelectorFromSet(ls Set) Selector {
 	return andTerm(items)
 }
 
-// valueEscaper prefixes \,= characters with a backslash
+// valueEscaper prefixes \,=,* characters with a backslash
 var valueEscaper = strings.NewReplacer(
 	// escape \ characters
 	`\`, `\\`,
-	// then escape , and = characters to allow unambiguous parsing of the value in a fieldSelector
+	// then escape , = and * characters to allow unambiguous parsing of the value in a fieldSelector
 	`,`, `\,`,
 	`=`, `\=`,
+	`*`, `\*`,
 )
 
 // EscapeValue escapes an arbitrary literal string for use as a fieldSelector value
 func EscapeValue(s string) string {
-	return valueEscaper.Replace(s)
+	return escapeValue(s, nil)
+}
+
+func escapeValue(s string, wildcard []bool) string {
+	if len(wildcard) == 0 {
+		return valueEscaper.Replace(s)
+	}
+
+	v := bytes.NewBuffer(make([]byte, 0, len(s)))
+	for i, c := range s {
+		if c == '*' && i < len(wildcard) && wildcard[i] {
+			v.WriteRune(c)
+			continue
+		}
+		v.WriteString(valueEscaper.Replace(string(c)))
+	}
+	return v.String()
 }
 
 // InvalidEscapeSequence indicates an error occurred unescaping a field selector
@@ -307,22 +420,30 @@ func (i UnescapedRune) Error() string {
 // UnescapeValue unescapes a fieldSelector value and returns the original literal value.
 // May return the original string if it contains no escaped or special characters.
 func UnescapeValue(s string) (string, error) {
+	value, _, _, err := unescapeValue(s)
+	return value, err
+}
+
+func unescapeValue(s string) (string, []bool, bool, error) {
 	// if there's no escaping or special characters, just return to avoid allocation
-	if !strings.ContainsAny(s, `\,=`) {
-		return s, nil
+	if !strings.ContainsAny(s, `\,=*`) {
+		return s, nil, false, nil
 	}
 
 	v := bytes.NewBuffer(make([]byte, 0, len(s)))
+	var wildcard []bool
+	hasWildcard := false
 	inSlash := false
 	for _, c := range s {
 		if inSlash {
 			switch c {
-			case '\\', ',', '=':
+			case '\\', ',', '=', '*':
 				// omit the \ for recognized escape sequences
 				v.WriteRune(c)
+				wildcard = append(wildcard, false)
 			default:
 				// error on unrecognized escape sequences
-				return "", InvalidEscapeSequence{sequence: string([]rune{'\\', c})}
+				return "", nil, false, InvalidEscapeSequence{sequence: string([]rune{'\\', c})}
 			}
 			inSlash = false
 			continue
@@ -333,18 +454,25 @@ func UnescapeValue(s string) (string, error) {
 			inSlash = true
 		case ',', '=':
 			// unescaped , and = characters are not allowed in field selector values
-			return "", UnescapedRune{r: c}
+			return "", nil, false, UnescapedRune{r: c}
+		case '*':
+			v.WriteRune(c)
+			wildcard = append(wildcard, true)
+			hasWildcard = true
 		default:
 			v.WriteRune(c)
+			for i := 0; i < len(string(c)); i++ {
+				wildcard = append(wildcard, false)
+			}
 		}
 	}
 
 	// Ending with a single backslash is an invalid sequence
 	if inSlash {
-		return "", InvalidEscapeSequence{sequence: "\\"}
+		return "", nil, false, InvalidEscapeSequence{sequence: "\\"}
 	}
 
-	return v.String(), nil
+	return v.String(), wildcard, hasWildcard, nil
 }
 
 // ParseSelectorOrDie takes a string representing a selector and returns an
@@ -427,6 +555,66 @@ func splitTerm(term string) (lhs, op, rhs string, ok bool) {
 	return "", "", "", false
 }
 
+func newParsedHasTerm(field, value string, wildcard []bool, hasWildcard bool) Selector {
+	if hasWildcard {
+		return &hasWildcardTerm{
+			hasTerm:  hasTerm{field: field, value: value},
+			wildcard: wildcard,
+		}
+	}
+	return &hasTerm{field: field, value: value}
+}
+
+func newParsedNotHasTerm(field, value string, wildcard []bool, hasWildcard bool) Selector {
+	if hasWildcard {
+		return &notHasWildcardTerm{
+			notHasTerm: notHasTerm{field: field, value: value},
+			wildcard:  wildcard,
+		}
+	}
+	return &notHasTerm{field: field, value: value}
+}
+
+func wildcardForValue(value string) []bool {
+	if !strings.Contains(value, "*") {
+		return nil
+	}
+	wildcard := make([]bool, len(value))
+	for i := range value {
+		if value[i] == '*' {
+			wildcard[i] = true
+		}
+	}
+	return wildcard
+}
+
+func matchWildcard(pattern string, wildcard []bool, value string) bool {
+	patternIndex, valueIndex := 0, 0
+	starIndex, starValueIndex := -1, 0
+	for valueIndex < len(value) {
+		switch {
+		case patternIndex < len(pattern) && pattern[patternIndex] == value[valueIndex]:
+			patternIndex++
+			valueIndex++
+		case patternIndex < len(pattern) && patternIndex < len(wildcard) && wildcard[patternIndex]:
+			starIndex = patternIndex
+			starValueIndex = valueIndex
+			patternIndex++
+		case starIndex != -1:
+			patternIndex = starIndex + 1
+			starValueIndex++
+			valueIndex = starValueIndex
+		default:
+			return false
+		}
+	}
+
+	for patternIndex < len(pattern) && patternIndex < len(wildcard) && wildcard[patternIndex] {
+		patternIndex++
+	}
+	return patternIndex == len(pattern)
+}
+
 func parseSelector(selector string, fn TransformFunc) (Selector, error) {
 	parts := splitTerms(selector)
 	sort.StringSlice(parts).Sort()
@@ -439,17 +627,17 @@ func parseSelector(selector string, fn TransformFunc) (Selector, error) {
 		if !ok {
 			return nil, fmt.Errorf("invalid selector: '%s'; can't understand '%s'", selector, part)
 		}
-		unescapedRHS, err := UnescapeValue(rhs)
+		unescapedRHS, wildcard, hasWildcard, err := unescapeValue(rhs)
 		if err != nil {
 			return nil, err
 		}
 		switch op {
 		case notEqualOperator:
-			items = append(items, &notHasTerm{field: lhs, value: unescapedRHS})
+			items = append(items, newParsedNotHasTerm(lhs, unescapedRHS, wildcard, hasWildcard))
 		case doubleEqualOperator:
-			items = append(items, &hasTerm{field: lhs, value: unescapedRHS})
+			items = append(items, newParsedHasTerm(lhs, unescapedRHS, wildcard, hasWildcard))
 		case equalOperator:
-			items = append(items, &hasTerm{field: lhs, value: unescapedRHS})
+			items = append(items, newParsedHasTerm(lhs, unescapedRHS, wildcard, hasWildcard))
 		default:
 			return nil, fmt.Errorf("invalid selector: '%s'; can't understand '%s'", selector, part)
 		}
